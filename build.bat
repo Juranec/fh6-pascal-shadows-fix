@@ -14,7 +14,7 @@ ml64 /nologo /c /Cp /Fofwd.obj fwd.asm
 if errorlevel 1 exit /b 1
 cl /nologo /c /O2 /MT /EHsc /std:c++17 /I. d3d12_proxy.cpp
 if errorlevel 1 exit /b 1
-link /nologo /DLL /OUT:d3d12.dll d3d12_proxy.obj fwd.obj kernel32.lib user32.lib @exports.rsp
+link /nologo /DLL /OUT:d3d12.dll d3d12_proxy.obj fwd.obj kernel32.lib user32.lib dxgi.lib @exports.rsp
 if errorlevel 1 exit /b 1
 echo.
 echo Built d3d12.dll. Exports:

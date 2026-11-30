@@ -16,6 +16,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <set>
 #include <unordered_map>
 #include <vector>
 #include <cstring>
@@ -38,6 +39,10 @@ static HMODULE g_self;
 static wchar_t g_iniPath[MAX_PATH];
 static wchar_t g_logPath[MAX_PATH];
 static SRWLOCK g_logLock = SRWLOCK_INIT;
+static const ULONGLONG g_t0 = GetTickCount64();          // log timestamps are seconds since DLL load
+static std::atomic<unsigned> g_psoCount{0};              // pipeline creates/loads seen (used by crash_diag.inc)
+static std::atomic<ULONGLONG> g_psoLastTick{0};
+static inline void PsoNote() { g_psoCount++; g_psoLastTick = GetTickCount64(); }
 
 static struct Config {
     int installHooks = 1;      // 0 = no hooking at all: proxy only forwards D3D12CreateDevice (diagnostic)
@@ -62,7 +67,7 @@ static void Log(const char* fmt, ...) {
     AcquireSRWLockExclusive(&g_logLock);
     FILE* f = _wfopen(g_logPath, L"a");
     if (f) {
-        fprintf(f, "%s\n", buf);
+        fprintf(f, "[%8.2f] %s\n", (double)(GetTickCount64() - g_t0) / 1000.0, buf);
         fclose(f);
     }
     ReleaseSRWLockExclusive(&g_logLock);
@@ -91,6 +96,33 @@ struct Crumb {
 };
 #define FIRST(tag) do { static std::atomic<bool> f_{false}; if (!f_.exchange(true)) Log("first call: %s", tag); } while (0)
 
+// Walks the stack of the faulting thread from the exception context (x64 unwind tables).
+static void LogBacktrace(const CONTEXT* c) {
+    static thread_local bool busy = false;
+    if (busy) return;
+    busy = true;
+    CONTEXT ctx = *c;
+    for (int i = 0; i < 24 && ctx.Rip; i++) {
+        wchar_t mm[MAX_PATH + 40];
+        ModuleOf((void*)ctx.Rip, mm, MAX_PATH + 40);
+        Log("  frame %d: %p [%ls]", i, (void*)ctx.Rip, mm);
+        DWORD64 base = 0;
+        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
+        if (!rf) {
+            DWORD64 ret = 0;
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), (void*)ctx.Rsp, &ret, sizeof ret, &got) || got != sizeof ret) break;
+            ctx.Rip = ret;
+            ctx.Rsp += 8;
+        } else {
+            PVOID handlerData = nullptr;
+            DWORD64 frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, rf, &ctx, &handlerData, &frame, nullptr);
+        }
+    }
+    busy = false;
+}
+
 static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != 0xC0000409 && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
@@ -108,49 +140,75 @@ static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* ep) {
     Log("EXCEPTION 0x%08lx rip=%p [%ls] rsp=%p [rsp]=%p [%ls] info0=%llu info1=%p inside_hook='%s'", (unsigned long)code,
         (void*)c->Rip, m1, (void*)c->Rsp, ret, m2, (unsigned long long)ep->ExceptionRecord->ExceptionInformation[0],
         (void*)ep->ExceptionRecord->ExceptionInformation[1], t_where);
+    LogBacktrace(c);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Vtable patching with per-vtable originals
 // ---------------------------------------------------------------------------------------------
+static const int kOrigCap = 4096;        // distinct vtables per hooked slot (runtime-cloned list vtables add many)
+static const int kOrigHash = 16384;      // hash index size (power of two, > 2 * kOrigCap)
 struct OrigMap {
-    struct E { void** vt; void* fn; } e[32];
+    struct E { void** vt; void* fn; } e[kOrigCap];   // insertion order (e[0] = the first original ever registered)
     std::atomic<int> n{0};
-    void* Find(const void* obj) const {
-        void** vt = *(void***)obj;
-        int c = n.load(std::memory_order_acquire);
-        for (int i = 0; i < c; i++)
-            if (e[i].vt == vt) return e[i].fn;
+    std::atomic<int> h[kOrigHash];                     // open-addressing index: entry index + 1, 0 = empty
+    OrigMap() { for (int i = 0; i < kOrigHash; i++) h[i].store(0, std::memory_order_relaxed); }
+    static unsigned HashOf(const void* p) {
+        uint64_t x = (uint64_t)(uintptr_t)p >> 3;
+        x ^= x >> 15;
+        x *= 0x9E3779B97F4A7C15ull;
+        return (unsigned)(x >> 40) & (unsigned)(kOrigHash - 1);
+    }
+    void* FindVt(void** vt) const {                    // lock-free; safe against a concurrent Add
+        unsigned i = HashOf(vt);
+        for (int probes = 0; probes < kOrigHash; probes++) {
+            int k = h[i].load(std::memory_order_acquire);
+            if (!k) return nullptr;
+            if (e[k - 1].vt == vt) return e[k - 1].fn;
+            i = (i + 1) & (unsigned)(kOrigHash - 1);
+        }
         return nullptr;
+    }
+    void* Find(const void* obj) const { return FindVt(*(void***)obj); }
+    bool Add(void** vt, void* fn) {                    // caller holds g_patchLock
+        int c = n.load(std::memory_order_relaxed);
+        if (c >= kOrigCap) return false;
+        e[c].vt = vt;
+        e[c].fn = fn;
+        unsigned i = HashOf(vt);
+        while (h[i].load(std::memory_order_relaxed)) i = (i + 1) & (unsigned)(kOrigHash - 1);
+        h[i].store(c + 1, std::memory_order_release);  // entry is complete before it becomes visible
+        n.store(c + 1, std::memory_order_release);
+        return true;
     }
 };
 
 static SRWLOCK g_patchLock = SRWLOCK_INIT;
+static thread_local bool t_patchQuiet = false;         // set while adopting many cloned vtables: no per-slot log line
 
 static bool Patch(void** vt, int idx, void* hook, OrigMap& m) {
-    for (int i = 0, c = m.n.load(std::memory_order_acquire); i < c; i++)
-        if (m.e[i].vt == vt) return true;          // fast path: already patched
+    if (m.FindVt(vt)) return true;                     // fast path: already patched
     bool ok = true;
     AcquireSRWLockExclusive(&g_patchLock);
-    int c = m.n.load();
-    bool have = false;
-    for (int i = 0; i < c; i++)
-        if (m.e[i].vt == vt) have = true;
-    if (!have) {
-        if (c >= 32 || vt[idx] == hook) {
+    if (!m.FindVt(vt)) {
+        void* orig = vt[idx];
+        if (orig == hook) {
             ok = false;
+        } else if (!m.Add(vt, orig)) {                 // original is published before the slot is patched
+            ok = false;
+            static std::atomic<int> warned{0};
+            if (warned.fetch_add(1) < 5) Log("patch table full (%d vtables) for slot %d: this vtable is NOT hooked", kOrigCap, idx);
         } else {
-            m.e[c].vt = vt;
-            m.e[c].fn = vt[idx];
-            m.n.store(c + 1, std::memory_order_release);   // publish original before patching
             DWORD old;
             VirtualProtect(&vt[idx], sizeof(void*), PAGE_READWRITE, &old);
             vt[idx] = hook;
             VirtualProtect(&vt[idx], sizeof(void*), old, &old);
-            wchar_t mod[MAX_PATH + 40];
-            ModuleOf(m.e[c].fn, mod, MAX_PATH + 40);
-            Log("patched vtable %p slot %d, original %p [%ls]", (void*)vt, idx, m.e[c].fn, mod);
+            if (!t_patchQuiet) {
+                wchar_t mod[MAX_PATH + 40];
+                ModuleOf(orig, mod, MAX_PATH + 40);
+                Log("patched vtable %p slot %d, original %p [%ls]", (void*)vt, idx, orig, mod);
+            }
         }
     }
     ReleaseSRWLockExclusive(&g_patchLock);
@@ -493,11 +551,15 @@ static void NoteReplaced(const char* where, const std::vector<uint8_t>& r) {
 struct RtFormatArray { DXGI_FORMAT f[8]; UINT n; };
 // Local copy of D3D12_PIPELINE_STATE_STREAM_DESC (same layout) so we don't depend on the SDK version.
 struct PsoStreamDesc { SIZE_T SizeInBytes; void* pPipelineStateSubobjectStream; };
+// flight_rec.inc (included further down) registers every pipeline so draws can be attributed to shaders
+static void Flight_NoteGraphics(void* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d);
+static void Flight_NoteStream(void* pso, const PsoStreamDesc* d);
 static inline size_t AlignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
 // Walks the subobject stream using the known layout of each subobject type. Returns false if it meets a type
 // it does not know. Output: offsets of the PS payload and of the CACHED_PSO payload (-1 if absent).
-static bool ParseStream(const uint8_t* s, size_t size, size_t* psInner, size_t* cachedInner) {
+static bool ParseStream(const uint8_t* s, size_t size, size_t* psInner, size_t* cachedInner,
+                        void (*visit)(uint32_t, size_t, void*) = nullptr, void* visitCtx = nullptr) {
     *psInner = *cachedInner = (size_t)-1;
     size_t off = 0;
     while (off + 8 <= size) {
@@ -526,6 +588,7 @@ static bool ParseStream(const uint8_t* s, size_t size, size_t* psInner, size_t* 
         }
         size_t inner = AlignUp(off + 4, ial);
         if (inner + isz > size) return false;
+        if (visit && ((type >= 1 && type <= 6) || type == 24 || type == 25)) visit(type, inner, visitCtx);
         if (type == 2) *psInner = inner;
         if (type == 19) *cachedInner = inner;
         off = AlignUp(inner + isz, 8);
@@ -575,10 +638,11 @@ static bool MakePatchedStream(const PsoStreamDesc* d, std::vector<uint8_t>& buf,
 // Pipeline-creation hooks
 // ---------------------------------------------------------------------------------------------
 using PFN_CreateGPS = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
-static HRESULT STDMETHODCALLTYPE Hook_CreateGPS(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
+static HRESULT STDMETHODCALLTYPE Hook_CreateGPS_impl(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,
                                                 REFIID riid, void** pp) {
     Crumb crumb("CreateGraphicsPipelineState");
     FIRST("CreateGraphicsPipelineState");
+    PsoNote();
     PFN_CreateGPS o = (PFN_CreateGPS)g_mCreateGPS.Find(self);
     if (!o) { Log("CreateGraphicsPipelineState: no original for vtable %p", (void*)*(void***)self); return E_FAIL; }
     if (desc && desc->PS.pShaderBytecode) {
@@ -596,11 +660,18 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateGPS(ID3D12Device* self, const D3D12_
     return o(self, desc, riid, pp);
 }
 
+static HRESULT STDMETHODCALLTYPE Hook_CreateGPS(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
+    HRESULT hr = Hook_CreateGPS_impl(self, desc, riid, pp);
+    if (SUCCEEDED(hr) && pp && *pp && desc) Flight_NoteGraphics(*pp, desc);
+    return hr;
+}
+
 using PFN_CreatePS = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const PsoStreamDesc*, REFIID, void**);
-static HRESULT STDMETHODCALLTYPE Hook_CreatePS(ID3D12Device* self, const PsoStreamDesc* desc,
+static HRESULT STDMETHODCALLTYPE Hook_CreatePS_impl(ID3D12Device* self, const PsoStreamDesc* desc,
                                                REFIID riid, void** pp) {
     Crumb crumb("CreatePipelineState");
     FIRST("CreatePipelineState");
+    PsoNote();
     PFN_CreatePS o = (PFN_CreatePS)g_mCreatePS.Find(self);
     if (!o) { Log("CreatePipelineState: no original for vtable %p", (void*)*(void***)self); return E_FAIL; }
     std::vector<uint8_t> buf;
@@ -614,6 +685,12 @@ static HRESULT STDMETHODCALLTYPE Hook_CreatePS(ID3D12Device* self, const PsoStre
     return o(self, desc, riid, pp);
 }
 
+static HRESULT STDMETHODCALLTYPE Hook_CreatePS(ID3D12Device* self, const PsoStreamDesc* desc, REFIID riid, void** pp) {
+    HRESULT hr = Hook_CreatePS_impl(self, desc, riid, pp);
+    if (SUCCEEDED(hr) && pp && *pp && desc) Flight_NoteStream(*pp, desc);
+    return hr;
+}
+
 // ---- pipeline libraries: a hit in the library would hand back the ORIGINAL compiled pipeline, so for shaders
 // ---- we replace we build the pipeline ourselves instead.
 // ID3D12DeviceChild::GetDevice is vtable slot 7 (we avoid the SDK's ID3D12PipelineLibrary type).
@@ -624,10 +701,11 @@ static HRESULT GetDeviceOf(void* obj, REFIID riid, void** out) {
 
 using PFN_LoadGPS = HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*,
                                                 REFIID, void**);
-static HRESULT STDMETHODCALLTYPE Hook_LoadGPS(void* self, LPCWSTR name,
+static HRESULT STDMETHODCALLTYPE Hook_LoadGPS_impl(void* self, LPCWSTR name,
                                               const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
     Crumb crumb("LoadGraphicsPipeline");
     FIRST("LoadGraphicsPipeline");
+    PsoNote();
     PFN_LoadGPS o = (PFN_LoadGPS)g_mLoadGPS.Find(self);
     if (!o) { Log("LoadGraphicsPipeline: no original for vtable %p", (void*)*(void***)self); return E_FAIL; }
     if (desc && desc->PS.pShaderBytecode) {
@@ -649,12 +727,19 @@ static HRESULT STDMETHODCALLTYPE Hook_LoadGPS(void* self, LPCWSTR name,
     return o(self, name, desc, riid, pp);
 }
 
+static HRESULT STDMETHODCALLTYPE Hook_LoadGPS(void* self, LPCWSTR name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** pp) {
+    HRESULT hr = Hook_LoadGPS_impl(self, name, desc, riid, pp);
+    if (SUCCEEDED(hr) && pp && *pp && desc) Flight_NoteGraphics(*pp, desc);
+    return hr;
+}
+
 using PFN_LoadPipeline = HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, const PsoStreamDesc*,
                                                      REFIID, void**);
-static HRESULT STDMETHODCALLTYPE Hook_LoadPipeline(void* self, LPCWSTR name,
+static HRESULT STDMETHODCALLTYPE Hook_LoadPipeline_impl(void* self, LPCWSTR name,
                                                    const PsoStreamDesc* desc, REFIID riid, void** pp) {
     Crumb crumb("LoadPipeline");
     FIRST("LoadPipeline");
+    PsoNote();
     PFN_LoadPipeline o = (PFN_LoadPipeline)g_mLoadPipeline.Find(self);
     if (!o) { Log("LoadPipeline: no original for vtable %p", (void*)*(void***)self); return E_FAIL; }
     std::vector<uint8_t> buf;
@@ -671,6 +756,12 @@ static HRESULT STDMETHODCALLTYPE Hook_LoadPipeline(void* self, LPCWSTR name,
         }
     }
     return o(self, name, desc, riid, pp);
+}
+
+static HRESULT STDMETHODCALLTYPE Hook_LoadPipeline(void* self, LPCWSTR name, const PsoStreamDesc* desc, REFIID riid, void** pp) {
+    HRESULT hr = Hook_LoadPipeline_impl(self, name, desc, riid, pp);
+    if (SUCCEEDED(hr) && pp && *pp && desc) Flight_NoteStream(*pp, desc);
+    return hr;
 }
 
 static void PatchLibrary(IUnknown* lib) {
@@ -741,6 +832,45 @@ static void ResolveFwd() {
         g_fwd[i] = (void*)GetProcAddress(g_realMod, kFwdNames[i] ? kFwdNames[i] : MAKEINTRESOURCEA(kFwdOrds[i]));
 }
 
+#include "flight_rec.inc"
+
+// Dumps a shader the ini asked for (d3d12_proxy.ini [Flight] DumpShaderHashes): the DXIL container and, if DXC is available,
+// its disassembly, named by the full 128-bit hash, into d3d12_proxy_dump\. Once per shader.
+static void ProxyDumpShader(const D3D12_SHADER_BYTECODE& bc) {
+    const uint8_t* b = (const uint8_t*)bc.pShaderBytecode;
+    if (!b || bc.BytecodeLength < 36 || bc.BytecodeLength > (64u << 20) || !IsReadable(b, bc.BytecodeLength) || memcmp(b, "DXBC", 4) != 0) return;
+    char hex[33];
+    for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", b[4 + i]);
+    static SRWLOCK lk = SRWLOCK_INIT;
+    static std::set<std::string> done;
+    AcquireSRWLockExclusive(&lk);
+    bool isNew = done.insert(hex).second;
+    ReleaseSRWLockExclusive(&lk);
+    if (!isNew) return;
+    CreateDirectoryW(g_dumpDir, nullptr);
+    wchar_t path[MAX_PATH];
+    swprintf(path, MAX_PATH, L"%ls%hs.dxil", g_dumpDir, hex);
+    WriteNewFile(path, b, bc.BytecodeLength);
+    bool dis = false;
+    if (EnsureDxc()) {
+        AcquireSRWLockExclusive(&g_dxcCallLock);
+        ComPtr<IDxcBlobEncoding> input, text;
+        HRESULT hr = g_dxcUtils->CreateBlob(b, (UINT32)bc.BytecodeLength, DXC_CP_ACP, &input);
+        if (SUCCEEDED(hr)) hr = g_dxcCompiler->Disassemble(input.Get(), &text);
+        if (SUCCEEDED(hr) && text) {
+            size_t n = text->GetBufferSize();
+            const char* t = (const char*)text->GetBufferPointer();
+            while (n && t[n - 1] == 0) n--;
+            swprintf(path, MAX_PATH, L"%ls%hs.txt", g_dumpDir, hex);
+            WriteNewFile(path, t, n);
+            dis = true;
+        }
+        ReleaseSRWLockExclusive(&g_dxcCallLock);
+    }
+    Log("dumped shader %s (%u bytes)%s", hex, (unsigned)bc.BytecodeLength, dis ? " + disassembly" : " (no disassembly: DXC unavailable)");
+}
+#include "crash_diag.inc"
+
 using PFN_CreateDevice = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 using PFN_EnableExperimental = HRESULT(WINAPI*)(UINT, const IID*, void*, UINT*);
 static PFN_CreateDevice g_realCreateDevice = nullptr;
@@ -770,6 +900,8 @@ static BOOL CALLBACK InitFn(PINIT_ONCE, PVOID, PVOID*) {
     AddVectoredExceptionHandler(1, CrashLogger);
 
     ResolveFwd();
+    Diag_Init();
+    Flight_Init();
     HMODULE real = g_realMod;
     if (real) g_realCreateDevice = (PFN_CreateDevice)GetProcAddress(real, "D3D12CreateDevice");
     Log("d3d12_proxy init: real d3d12 %p, installHooks=%d dump=%d replace=%d autoPatch=%d cachePatches=%d hookLibraries=%d hookStreams=%d allowUnsigned=%d",
@@ -789,9 +921,14 @@ extern "C" HRESULT WINAPI Proxy_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE
                                                   void** ppDevice) {
     InitOnceExecuteOnce(&g_once, InitFn, nullptr, nullptr);
     if (!g_realCreateDevice) return E_FAIL;
+    Diag_BeforeCreate();
     HRESULT hr = g_realCreateDevice(adapter, fl, riid, ppDevice);
     Log("D3D12CreateDevice -> 0x%08lx (riid {%08lx-...})", (unsigned long)hr, (unsigned long)riid.Data1);
-    if (g_cfg.installHooks && SUCCEEDED(hr) && ppDevice && *ppDevice) InstallDeviceHooks((IUnknown*)*ppDevice);
+    if (SUCCEEDED(hr) && ppDevice && *ppDevice) {
+        if (g_cfg.installHooks) InstallDeviceHooks((IUnknown*)*ppDevice);
+        Diag_AfterCreate((IUnknown*)*ppDevice);   // independent of InstallHooks
+        Flight_InstallDevice((IUnknown*)*ppDevice);
+    }
     return hr;
 }
 
