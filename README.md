@@ -28,6 +28,17 @@ The included `d3d12_proxy.ini` is ready to use. Most players do not need to chan
 - `AutoPatch skipped` in the log: the proxy could not patch that shader. It will keep using the original shader.
 - The game still has no shadows: keep `d3d12_proxy.log` and include it when reporting the problem.
 
+## Crash diagnostics (optional)
+
+The proxy also includes optional crash-diagnostic tooling for Pascal GPUs, controlled through `d3d12_proxy.ini`. Enable only while diagnosing a crash — these add overhead.
+
+- `[Diag]` — DRED breadcrumbs/page-fault capture, VRAM sampling, and a watchdog that dumps information (`d3d12_proxy_dred.txt`) when the device is removed.
+- `[Flight]` — a command-list flight recorder (`d3d12_proxy_flight.txt`), barrier-injection experiments, shader hash dump/skip, and root-argument watching.
+- A crash logger with stack backtrace that fires on access violations and related exceptions.
+- `build.bat` links `dxgi.lib` (required by the DRED/DXGI code).
+
+Enable individual features via their `Enable=1` keys in `d3d12_proxy.ini`. The defaults leave crash diagnostics off unless you opt in.
+
 ## Build
 
 See [BUILD.md](BUILD.md) for build instructions.
